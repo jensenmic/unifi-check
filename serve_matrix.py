@@ -16,6 +16,7 @@ Usage:
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -100,6 +101,14 @@ def make_handler(directory):
     return Handler
 
 
+def open_browser(url):
+    # The browser inherits our environment; GTK 4 prints a warning if told to load atk-bridge.
+    modules = os.environ.get("GTK_MODULES")
+    if modules:
+        os.environ["GTK_MODULES"] = ":".join(m for m in modules.split(":") if m != "atk-bridge")
+    webbrowser.open(url)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Serve the firewall policy matrix viewer.")
     ap.add_argument("--dir", default=".", help="Directory holding the audit files (default: current)")
@@ -117,7 +126,7 @@ def main():
     print(f"Latest audit file: {top['name'] if top else 'none found'}")
     print(f"Serving {url}  (Ctrl+C to stop)")
     if args.open:
-        webbrowser.open(url)
+        open_browser(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

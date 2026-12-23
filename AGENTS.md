@@ -9,7 +9,7 @@ Read-only UniFi OS config exporter for security audits. Single script, `unifi_au
 - Keep the exporter read-only: GET requests only, never POST/PUT/DELETE against the console.
 - Never write the API key to output or logs. It comes from `UNIFI_API_KEY` or a hidden prompt, never a CLI flag.
 - Route all output through `redact()`. Add new secret-bearing field names to `SECRET_KEY_RE`; UniFi prefixes secrets with `x_`.
-- Keep client data to counts only (`summarise_clients`); never export hostnames, MACs or IPs.
+- Keep client data to counts only (`summarise_clients`) by default. Client hostnames, MACs and IPs are exported only with the `--clients` flag, limited to the fields in `CLIENT_KEEP`.
 - Treat `unifi_audit_*.json` as sensitive network config, even redacted. Do not commit or paste it elsewhere; `.gitignore` excludes it.
 - Add no third-party dependencies; the script must run with bare `python3`.
 

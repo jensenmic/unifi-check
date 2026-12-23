@@ -14,6 +14,7 @@ you can review and share for a security audit.
 Usage:
     python3 unifi_audit_export.py --host 192.168.1.1
     python3 unifi_audit_export.py --host unifi.local --verify-tls   # if you have a valid cert
+    python3 unifi_audit_export.py --host 192.168.1.1 --clients      # also list connected clients
 """
 
 import argparse
@@ -146,6 +147,11 @@ PORT_KEEP = {
     "is_uplink", "media", "op_mode", "stp_state", "dot1x_ctrl", "egress_rate_limit_kbps_enabled",
     "storm_ctrl_bcast_enabled", "lldpmed_enabled", "autoneg",
 }
+CLIENT_KEEP = {
+    "name", "hostname", "mac", "ip", "last_ip", "oui", "network", "network_id", "vlan",
+    "essid", "is_wired", "is_guest", "ap_mac", "sw_mac", "sw_port", "use_fixedip",
+    "fixed_ip", "first_seen", "last_seen", "uptime",
+}
 
 
 def trim_device(d):
@@ -169,6 +175,11 @@ def summarise_clients(clients):
         "by_vendor_oui": dict(by_oui.most_common(40)),
         "wired_vs_wireless": dict(wired),
     }
+
+
+def list_clients(clients):
+    """One record per client, identifying fields included. Only used with --clients."""
+    return [{k: v for k, v in c.items() if k in CLIENT_KEEP} for c in clients or []]
 
 
 # -------------------------------------------------------------- collection --
@@ -228,6 +239,9 @@ def main():
     ap.add_argument("--verify-tls", action="store_true",
                     help="Verify the TLS certificate (off by default: consoles use self-signed certs)")
     ap.add_argument("--out", default=None, help="Output file name")
+    ap.add_argument("--clients", action="store_true",
+                    help="Also export the connected client list (names, MACs, IPs); "
+                         "default is counts only")
     args = ap.parse_args()
 
     key = os.environ.get("UNIFI_API_KEY") or getpass.getpass("UniFi API key (hidden): ").strip()
@@ -278,6 +292,9 @@ def main():
         status, data = c.get(f"{prefix}/api/s/{short}/stat/sta")
         site["legacy"]["clients_summary"] = (summarise_clients(unwrap(data))
                                              if status == 200 else {"_status": status})
+        if args.clients:
+            site["legacy"]["clients"] = (list_clients(unwrap(data))
+                                         if status == 200 else {"_status": status})
 
         for name, ep in V2_SITE_ENDPOINTS.items():
             status, data = c.get(f"{prefix}/v2/api/site/{short}/{ep}")
@@ -296,7 +313,10 @@ def main():
     print(f"\nDone: {ok}/{len(c.log)} requests succeeded (some 404s are normal - not every"
           f" endpoint exists on every version).")
     print(f"Wrote {fname}. Secrets (WiFi passphrases, RADIUS/VPN keys etc.) are redacted.")
-    print("Skim it if you like, then upload it to the chat.")
+    if args.clients:
+        print("It lists client names, MACs and IPs, so check who you share it with.")
+    else:
+        print("Skim it if you like, then upload it to the chat.")
 
 
 if __name__ == "__main__":

@@ -55,6 +55,7 @@ function fixture() {
 
 const leaf = (m, id) => m.tree.flatMap(z => FM.leavesOfZone(z)).find(l => l.id === id);
 const model = () => FM.buildModel(fixture());
+const vlans = (m, zone) => m.tree.find(z => z.name === zone).vlans;
 
 test('parseRange handles CIDR, host bits, hosts, ranges and rejects IPv6', () => {
   const r = FM.parseRange('192.168.2.1/24');
@@ -73,14 +74,14 @@ test('buildModel rejects exports without policies or sites', () => {
 
 test('tree: zones, VLANs, unnamed device per VLAN, clients only when named', () => {
   const m = model();
-  assert.deepStrictEqual(m.tree.map(z => z.name), ['Lan', 'Servers', 'External']);
-  const home = m.tree[0].vlans[0];
+  assert.deepStrictEqual(m.tree.map(z => z.name), ['External', 'Lan', 'Servers']);
+  const home = vlans(m, 'Lan')[0];
   assert.strictEqual(home.name, 'Home');
-  assert.deepStrictEqual(home.leaves.map(l => l.label).sort(), ['10.0.1.50', MAC, 'other devices']);
-  assert.deepStrictEqual(m.tree[1].vlans[0].leaves.map(l => l.label), ['other devices']); // no clients named there
+  assert.deepStrictEqual(home.leaves.map(l => l.label).sort(), ['10.0.1.50', MAC, 'Default']);
+  assert.deepStrictEqual(vlans(m, 'Servers')[0].leaves.map(l => l.label), ['Default']); // no clients named there
   // WAN network is not a VLAN; External gets a single placeholder entry
-  assert.strictEqual(m.tree[2].vlans.length, 1);
-  assert.strictEqual(m.tree[2].vlans[0].leaves[0].label, 'all devices');
+  assert.strictEqual(vlans(m, 'External').length, 1);
+  assert.strictEqual(vlans(m, 'External')[0].leaves[0].label, 'all devices');
 });
 
 test('unnamed device follows the zone default', () => {
@@ -99,17 +100,50 @@ test('port-limited client rule gives Policies on top of a Block default', () => 
 
 test('rule covering all traffic from a named host wins over the default', () => {
   const m = model();
-  const host = m.tree[0].vlans[0].leaves.find(l => l.ip !== null);
+  const host = vlans(m, 'Lan')[0].leaves.find(l => l.ip !== null);
   assert.strictEqual(FM.effect(m, host, leaf(m, 'other:' + N.srv)).state, 'allow');
 });
 
-test('allow-all rule makes Allow all; disabled and return-only rules are ignored', () => {
+test('allow-all rule makes Allow all; disabled rules are ignored', () => {
   const m = model();
   assert.strictEqual(FM.effect(m, leaf(m, 'other:' + N.home), leaf(m, 'other:' + zoneExt(m))).state, 'allow');
   assert.strictEqual(FM.effect(m, leaf(m, 'other:' + N.srv), leaf(m, 'other:' + zoneExt(m))).state, 'block'); // disabled block ignored -> default block
-  assert.strictEqual(FM.effect(m, leaf(m, 'other:' + N.srv), leaf(m, 'other:' + N.home)).state, 'block'); // return-only allow ignored
+  assert.strictEqual(FM.effect(m, leaf(m, 'other:' + N.srv), leaf(m, 'other:' + N.home)).state, 'return'); // new connections blocked, replies allowed
 });
 const zoneExt = () => Z.ext;
+
+test('a block ahead of the return rule wins over it', () => {
+  const d = fixture();
+  d.sites[0].v2.firewall_policies.push(pol('block all', 0, { zone_id: Z.srv }, { zone_id: Z.lan }, { action: 'BLOCK' }));
+  const m = FM.buildModel(d);
+  assert.strictEqual(FM.effect(m, leaf(m, 'other:' + N.srv), leaf(m, 'other:' + N.home)).state, 'block');
+});
+
+test('exported clients appear only where a policy names them, per side, by name', () => {
+  const d = fixture();
+  d.sites[0].legacy.clients = [{ mac: 'AA:BB:CC:00:00:02', network_id: N.srv, ip: '10.0.2.9', hostname: 'nas' }];
+  assert.deepStrictEqual(vlans(FM.buildModel(d), 'Servers')[0].leaves.map(l => l.label), ['Default']); // not named
+  d.sites[0].v2.firewall_policies.push(pol('to nas', 100, { zone_id: Z.lan },
+    { zone_id: Z.srv, matching_target: 'CLIENT', client_macs: ['aa:bb:cc:00:00:02'] }));
+  const v = vlans(FM.buildModel(d), 'Servers')[0];
+  assert.deepStrictEqual(FM.leavesOfVlan(v, 'dst').map(l => l.label), ['Default', 'nas']);
+  assert.deepStrictEqual(FM.leavesOfVlan(v, 'src').map(l => l.label), ['Default']);
+});
+
+test('zones follow the fixed order, unlisted ones last', () => {
+  const d = fixture();
+  d.sites[0].v2.firewall_zones = ['Hotspot', 'Custom', 'Internal', 'External'].map(n => ({ _id: n, name: n }));
+  d.sites[0].v2.firewall_policies = [];
+  assert.deepStrictEqual(FM.buildModel(d).tree.map(z => z.name), ['External', 'Internal', 'Hotspot', 'Custom']);
+});
+
+test('a client has an explicit rule only for the combinations a rule names it in', () => {
+  const m = model();
+  const client = leaf(m, 'mac:' + MAC.toLowerCase());
+  assert.strictEqual(FM.hasExplicitRule(m, client, leaf(m, 'other:' + N.srv)), true);
+  assert.strictEqual(FM.hasExplicitRule(m, client, leaf(m, 'other:' + Z.ext)), false); // only zone-wide rules
+  assert.strictEqual(FM.hasExplicitRule(m, leaf(m, 'other:' + N.home), leaf(m, 'other:' + N.srv)), false);
+});
 
 test('two devices in the same VLAN are not routed', () => {
   const m = model();
@@ -118,12 +152,12 @@ test('two devices in the same VLAN are not routed', () => {
 
 test('aggregate: uniform cells stay uniform, mixed cells become Policies', () => {
   const m = model();
-  const home = m.tree[0].vlans[0], srv = m.tree[1].vlans[0];
+  const home = vlans(m, 'Lan')[0], srv = vlans(m, 'Servers')[0];
   const mixed = FM.aggregate(m, home.leaves, srv.leaves);
   assert.strictEqual(mixed.state, 'policies');
   assert.strictEqual(mixed.base, 'mixed'); // block, block-with-policy, allow
-  const uniform = FM.aggregate(m, srv.leaves, m.tree[0].vlans[0].leaves.slice(0, 1));
-  assert.strictEqual(uniform.state, 'block');
+  const uniform = FM.aggregate(m, srv.leaves, vlans(m, 'Lan')[0].leaves.slice(0, 1));
+  assert.strictEqual(uniform.state, 'return');
 });
 
 test('an IP rule covering a whole subnet applies to the unnamed device of that VLAN', () => {

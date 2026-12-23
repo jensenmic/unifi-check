@@ -44,6 +44,12 @@
 
   const lower = s => String(s).toLowerCase();
   const isBlockAction = a => a !== 'ALLOW';
+  const isReturnOnly = p => p.connection_state_type === 'RESPOND_ONLY';
+
+  const ZONE_ORDER = ['external', 'gateway', 'dmz', 'vpn', 'management', 'security',
+    'storage & servers', 'internal', 'iot', 'hotspot'];
+  // Unlisted (custom) zones go last, in export order.
+  const zoneRank = z => { const i = ZONE_ORDER.indexOf(lower(z.name)); return i < 0 ? ZONE_ORDER.length : i; };
 
   function buildModel(data) {
     const site = data && Array.isArray(data.sites) ? data.sites[0] : null;
@@ -54,7 +60,8 @@
     const legacy = site.legacy || {};
     const warnings = [];
 
-    const zones = v2.firewall_zones.map(z => ({ id: z._id, name: z.name, networkIds: z.network_ids || [] }));
+    const zones = v2.firewall_zones.map(z => ({ id: z._id, name: z.name, networkIds: z.network_ids || [] }))
+      .sort((a, b) => zoneRank(a) - zoneRank(b));
     const zoneById = new Map(zones.map(z => [z.id, z]));
 
     const nets = (Array.isArray(legacy.networks) ? legacy.networks : [])
@@ -69,11 +76,11 @@
     const netById = new Map(nets.map(n => [n.id, n]));
     const allNetIds = new Set((Array.isArray(legacy.networks) ? legacy.networks : []).map(n => n._id));
 
-    // Usable policies: enabled, not return-traffic-only, both zones known.
+    // Usable policies: enabled, both zones known.
     const policies = [];
     const unknownZone = new Set();
     v2.firewall_policies.forEach((p, order) => {
-      if (!p.enabled || p.connection_state_type === 'RESPOND_ONLY') return;
+      if (!p.enabled) return;
       const sz = p.source && p.source.zone_id, dz = p.destination && p.destination.zone_id;
       if (!zoneById.has(sz) || !zoneById.has(dz)) { unknownZone.add(p.name); return; }
       for (const side of [p.source, p.destination]) {
@@ -92,17 +99,34 @@
       byPair.get(k).push(p);
     }
 
-    // Clients: only those a policy names (MAC in CLIENT target, single host in IP target).
+    // Clients: only those a policy names, as source (rows) and/or destination (columns).
+    // The export's client list (--clients) supplies their name, network and address.
+    const known = new Map();
+    for (const c of Array.isArray(legacy.clients) ? legacy.clients : []) {
+      const net = netById.get(c.network_id);
+      if (!net || !c.mac) continue;
+      const mac = lower(c.mac);
+      known.set(mac, { key: 'mac:' + mac, zoneId: net.zoneId, netId: net.id, mac, ip: ipv4ToInt(c.ip || c.last_ip || ''), name: c.name || c.hostname || null });
+    }
     const clients = new Map();
-    const addClient = (key, zoneId, props) => { if (!clients.has(key)) clients.set(key, Object.assign({ key, zoneId }, props)); };
+    const addClient = (props, flag) => {
+      if (!clients.has(props.key)) clients.set(props.key, Object.assign({ netId: null, name: null, src: false, dst: false }, props));
+      clients.get(props.key)[flag] = true;
+    };
+    const multicast = n => n >= ipv4ToInt('224.0.0.0') && n <= ipv4ToInt('239.255.255.255');
     for (const p of policies) {
-      for (const side of [p.source, p.destination]) {
+      for (const [side, flag] of [[p.source, 'src'], [p.destination, 'dst']]) {
         if (side.matching_target === 'CLIENT' && !side.match_opposite_clients) {
-          for (const mac of side.client_macs || []) addClient('mac:' + lower(mac), side.zone_id, { mac: lower(mac), ip: null });
+          for (const raw of side.client_macs || []) {
+            const mac = lower(raw);
+            addClient(known.get(mac) || { key: 'mac:' + mac, zoneId: side.zone_id, mac, ip: null }, flag);
+          }
         } else if (side.matching_target === 'IP' && !side.match_opposite_ips) {
           for (const s of side.ips || []) {
             const r = parseRange(s);
-            if (r && r.lo === r.hi) addClient('ip:' + r.lo, side.zone_id, { mac: null, ip: r.lo });
+            if (!r || r.lo !== r.hi || multicast(r.lo)) continue;
+            const match = [...known.values()].find(c => c.ip === r.lo && c.zoneId === side.zone_id);
+            addClient(match || { key: 'ip:' + r.lo, zoneId: side.zone_id, mac: null, ip: r.lo }, flag);
           }
         }
       }
@@ -118,7 +142,7 @@
     for (const n of nets) {
       treeZone.get(n.zoneId).vlans.push({
         id: n.id, netId: n.id, name: n.name, vlan: n.vlan, zoneId: n.zoneId, leaves: [{
-          id: 'other:' + n.id, kind: 'other', label: 'other devices', zoneId: n.zoneId, netId: n.id, range: n.range, mac: null, ip: null,
+          id: 'other:' + n.id, kind: 'other', label: 'Default', zoneId: n.zoneId, netId: n.id, range: n.range, mac: null, ip: null,
         }],
       });
     }
@@ -134,25 +158,27 @@
     for (const c of clients.values()) {
       const t = treeZone.get(c.zoneId);
       const real = t.vlans.filter(v => v.netId);
-      let vlan = null;
-      if (c.ip !== null) vlan = real.find(v => { const r = nets.find(n => n.id === v.netId).range; return r && c.ip >= r.lo && c.ip <= r.hi; }) || null;
+      let vlan = real.find(v => v.netId === c.netId) || null;
+      if (!vlan && c.ip !== null) vlan = real.find(v => { const r = nets.find(n => n.id === v.netId).range; return r && c.ip >= r.lo && c.ip <= r.hi; }) || null;
       if (!vlan && real.length === 1) vlan = real[0];
       if (!vlan && real.length === 0) vlan = t.vlans[0];
       if (!vlan) {
-        vlan = t.vlans.find(v => v.unknown);
-        if (!vlan) { vlan = { id: 'unknown:' + t.id, netId: null, name: '(VLAN unknown)', vlan: null, zoneId: t.id, pseudo: true, unknown: true, leaves: [] }; t.vlans.push(vlan); }
+        // Several networks and no way to tell which: list the client directly under its zone.
+        vlan = t.vlans.find(v => v.direct);
+        if (!vlan) { vlan = { id: 'direct:' + t.id, netId: null, name: '', vlan: null, zoneId: t.id, pseudo: true, direct: true, leaves: [] }; t.vlans.push(vlan); }
       }
       const net = nets.find(n => n.id === vlan.netId);
       vlan.leaves.push({
-        id: c.key, kind: 'client', label: c.mac ? c.mac.toUpperCase() : intToIp(c.ip), zoneId: c.zoneId,
-        netId: vlan.netId, range: net ? net.range : null, mac: c.mac, ip: c.ip,
+        id: c.key, kind: 'client', label: c.name || (c.mac ? c.mac.toUpperCase() : intToIp(c.ip)), zoneId: c.zoneId,
+        netId: vlan.netId, range: net ? net.range : null, mac: c.mac, ip: c.ip, src: c.src, dst: c.dst,
       });
     }
     return tree;
   }
 
-  const leavesOfVlan = v => v.leaves;
-  const leavesOfZone = z => z.vlans.flatMap(leavesOfVlan);
+  // side: 'src' (rows) or 'dst' (columns) hides clients no policy names on that side; omit for all.
+  const leavesOfVlan = (v, side) => v.leaves.filter(l => !side || l.kind !== 'client' || l[side]);
+  const leavesOfZone = (z, side) => z.vlans.flatMap(v => leavesOfVlan(v, side));
 
   // ------------------------------------------------------------ matching --
 
@@ -210,10 +236,29 @@
       !(p.schedule && p.schedule.mode && p.schedule.mode !== 'ALWAYS');
   }
 
+  // Does this side of a policy name the client itself (its MAC or its address)?
+  function names(t, leaf) {
+    if (leaf.kind !== 'client') return false;
+    if (t.matching_target === 'CLIENT') return !t.match_opposite_clients && !!leaf.mac && (t.client_macs || []).map(lower).includes(leaf.mac);
+    if (t.matching_target === 'IP') {
+      return !t.match_opposite_ips && leaf.ip !== null &&
+        (t.ips || []).map(parseRange).some(r => r && r.lo === leaf.ip && r.hi === leaf.ip);
+    }
+    return false;
+  }
+
+  // Is there a rule that names S or D and applies to this combination?
+  function hasExplicitRule(model, S, D) {
+    return (model.byPair.get(S.zoneId + '>' + D.zoneId) || []).some(p =>
+      (names(p.source, S) || names(p.destination, D)) &&
+      matchSide(p.source, S) !== 'none' && matchSide(p.destination, D) !== 'none');
+  }
+
   // --------------------------------------------------------------- effect --
 
   // Net effect of policies for traffic from leaf S to leaf D.
-  // state: 'allow' | 'block' | 'policies' (with base 'allow'|'block') | 'same'
+  // state: 'allow' | 'block' | 'return' | 'policies' (with base 'allow'|'block') | 'same'
+  // 'return': new connections are blocked, but a return-traffic rule lets replies through.
   function effect(model, S, D) {
     if (S.netId && S.netId === D.netId) return { state: 'same', applied: [], deciding: [] };
     const rules = model.byPair.get(S.zoneId + '>' + D.zoneId) || [];
@@ -222,6 +267,8 @@
     for (const p of rules) {
       const ms = matchSide(p.source, S), md = matchSide(p.destination, D);
       if (ms === 'none' || md === 'none') continue;
+      // Return-only rules never decide new connections, so they neither end nor narrow the evaluation.
+      if (isReturnOnly(p)) { applied.push({ p, role: 'return' }); continue; }
       if (coversAllTraffic(p, ms, md)) { applied.push({ p, role: 'terminal' }); terminal = p; break; }
       applied.push({ p, role: 'narrow' });
     }
@@ -229,7 +276,10 @@
     const base = terminal && isBlockAction(terminal.action) ? 'block' : 'allow';
     const deciding = applied.filter(a => a.role === 'narrow' && (isBlockAction(a.p.action) ? 'block' : 'allow') !== base);
     for (const a of applied) if (a.role === 'narrow' && !deciding.includes(a)) a.role = 'redundant';
-    if (deciding.length === 0) return { state: base, applied, deciding: [], assumed };
+    if (deciding.length === 0) {
+      const returns = base === 'block' && applied.some(a => a.role === 'return' && !isBlockAction(a.p.action));
+      return { state: returns ? 'return' : base, applied, deciding: [], assumed };
+    }
     return { state: 'policies', base, count: deciding.length, applied, deciding: deciding.map(d => d.p), assumed };
   }
 
@@ -243,11 +293,12 @@
     if (cells.length === 0) return { state: 'same', cells };
     const states = new Set(cells.map(c => c.e.state));
     if (states.size === 1 && !states.has('policies')) return { state: [...states][0], cells };
-    const bases = new Set(cells.map(c => c.e.base || c.e.state));
+    if ([...states].every(s => s === 'block' || s === 'return')) return { state: 'return', cells };
+    const bases = new Set(cells.map(c => c.e.base || (c.e.state === 'return' ? 'block' : c.e.state)));
     const ids = new Set();
     cells.forEach(c => c.e.deciding.forEach(p => ids.add(p._id + '|' + p.index)));
     return { state: 'policies', base: bases.size === 1 ? [...bases][0] : 'mixed', count: ids.size, cells };
   }
 
-  return { parseRange, ipv4ToInt, intToIp, buildModel, matchSide, effect, aggregate, leavesOfVlan, leavesOfZone };
+  return { parseRange, ipv4ToInt, intToIp, buildModel, matchSide, hasExplicitRule, effect, aggregate, leavesOfVlan, leavesOfZone };
 });
