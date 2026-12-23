@@ -49,8 +49,9 @@
   td.allow { background: var(--allow); color: var(--allow-fg); }
   td.block { background: var(--block); color: var(--block-fg); }
   td.return { background: var(--return); color: var(--return-fg); }
-  td.policies.b-allow { background: var(--allow); color: var(--allow-fg); box-shadow: inset 0 0 0 2px var(--mixed-fg); }
-  td.policies.b-block { background: var(--block); color: var(--block-fg); box-shadow: inset 0 0 0 2px var(--mixed-fg); }
+  td.policies.b-allow { background: var(--allow); color: var(--allow-fg); }
+  td.policies.b-block { background: var(--block); color: var(--block-fg); }
+  .warn { color: #e00000; font-weight: 800; font-size: 15px; margin-left: 4px; }
   td.policies.b-mixed { background: var(--mixed); color: var(--mixed-fg); }
   td.same { background: repeating-linear-gradient(45deg, var(--same), var(--same) 4px, transparent 4px, transparent 8px); color: var(--muted); cursor: default; }
   td.none { background: var(--same); cursor: default; }
@@ -80,8 +81,9 @@
   <span><span class="sw" style="background:var(--allow)"></span>Allow all</span>
   <span><span class="sw" style="background:var(--block)"></span>Block all</span>
   <span><span class="sw" style="background:var(--return)"></span>Allow return (new connections blocked; some or all replies allowed)</span>
-  <span><span class="sw" style="background:var(--allow);box-shadow:inset 0 0 0 2px var(--mixed-fg)"></span><span class="sw" style="background:var(--block);box-shadow:inset 0 0 0 2px var(--mixed-fg)"></span>Policies (outline, tint = default action; number = rules that change it)</span>
+  <span>Policies · N: tint = default action, N = rules that change it</span>
   <span><span class="sw" style="background:var(--mixed)"></span>Policies, mixed defaults</span>
+  <span><span class="warn">!</span> One of your rules is unreachable (never matches) or redundant (removing it changes nothing)</span>
   <span><span class="sw" style="background:repeating-linear-gradient(45deg,var(--same),var(--same) 3px,transparent 3px,transparent 6px)"></span>Same VLAN (not routed)</span>
   <span><span class="sw" style="background:var(--same)"></span>Client with no rule of its own for this combination</span>
   <span>Rows = Source, columns = Destination. Click a zone or VLAN header to collapse it; click a cell for details.</span>
@@ -278,7 +280,12 @@ function render() {
       }
       const td = el('td', { className: 'cell ' + a.state + (a.state === 'policies' ? ' b-' + a.base : '') }, cellLabel(a));
       td.title = row.path + '  →  ' + col.path + '\n' + cellLabel(a);
-      if (a.state !== 'same') td.onclick = () => select(row, col, td, a);
+      const dead = [...new Set(row.leaves.flatMap(x => col.leaves.flatMap(y => FM.flaggedFor(model, x, y))))];
+      if (dead.length) {
+        td.append(el('span', { className: 'warn' }, '!'));
+        td.title += '\nUnreachable or redundant: ' + dead.map(p => p.name).join(', ');
+      }
+      if (a.state !== 'same') td.onclick = () => select(row, col, td, a, dead);
       if (selected && selected.r === ri && selected.c === ci) td.classList.add('sel');
       td.dataset.r = ri; td.dataset.c = ci;
       tr.append(td);
@@ -292,11 +299,11 @@ function render() {
   for (const r of rows) { for (const c of r.cells) c.style.top = top + 'px'; top += r.offsetHeight || 24; }
 }
 
-function select(row, col, td, a) {
+function select(row, col, td, a, dead) {
   document.querySelectorAll('td.sel').forEach(x => x.classList.remove('sel'));
   td.classList.add('sel');
   selected = { r: +td.dataset.r, c: +td.dataset.c };
-  showDetail(row, col, a);
+  showDetail(row, col, a, dead);
 }
 
 function portsText(s) { return s.port_matching_type === 'SPECIFIC' || s.port ? (s.port || '') : ''; }
@@ -312,17 +319,18 @@ function targetText(s) {
   return bits.join(' ');
 }
 
-function ruleRow(p, role, pairs) {
+function ruleRow(p, role, pairs, flagged) {
+  if (role === 'redundant') role = 'same as catch-all';
   const tr = el('tr');
   const ret = p.connection_state_type === 'RESPOND_ONLY' && p.action === 'ALLOW';
   const act = el('span', { className: 'pill ' + (ret ? 'return' : p.action === 'ALLOW' ? 'allow' : 'block') }, ret ? 'ALLOW RETURN' : p.action);
-  tr.append(el('td', {}, String(p.index)), el('td', {}, p.name + (p.predefined ? ' (predefined)' : '')),
+  tr.append(el('td', {}, String(p.index)), el('td', {}, p.name + (p.predefined ? ' (predefined)' : ''), flagged ? el('span', { className: 'warn' }, '!') : ''),
     el('td', {}, act), el('td', {}, p.protocol), el('td', {}, targetText(p.source)), el('td', {}, targetText(p.destination)),
-    el('td', { className: role === 'redundant' ? 'dim' : '' }, role + (pairs ? ' · ' + pairs + ' pair(s)' : '')));
+    el('td', { className: role === 'same as catch-all' || role.startsWith('not reached') ? 'dim' : '' }, role + (pairs ? ' · ' + pairs + ' pair(s)' : '')));
   return tr;
 }
 
-function showDetail(row, col, a) {
+function showDetail(row, col, a, dead) {
   const d = $('detail');
   d.replaceChildren(el('h2', {}, row.path + '  →  ' + col.path), el('div', {}, 'Result: ' + cellLabel(a) +
     (a.state === 'policies' ? (a.base === 'mixed' ? ' (defaults differ between devices)' : ' (default ' + a.base + ')') : '')));
@@ -335,15 +343,26 @@ function showDetail(row, col, a) {
     cur.pairs++;
     byRule.set(k, cur);
   }
+  // Evaluation stops at the first rule matching all traffic; list the later ones too, as the console does.
+  for (const c of a.cells) for (const p of FM.rulesFor(model, c.s, c.d)) {
+    const k = p._id + '|' + p.index;
+    if (!byRule.has(k)) byRule.set(k, { p, pairs: 0, role: 'not reached' });
+  }
   const rules = [...byRule.values()].sort((x, y) => x.p.index - y.p.index);
   const tbl = el('table');
   tbl.append(el('thead', {}, el('tr', {}, ...['Index', 'Policy', 'Action', 'Protocol', 'Source', 'Destination', single ? 'Role' : 'Applies to'].map(h => el('th', {}, h)))));
   const tb = el('tbody');
-  for (const r of rules) tb.append(ruleRow(r.p, single || r.role === 'return' ? r.role : r.role === 'terminal' ? 'decides' : 'applies', single ? 0 : r.pairs + ' of ' + a.cells.length));
+  for (const r of rules) {
+    const by = model.unreachable.get(r.p), same = model.redundant.get(r.p);
+    if (by) tb.append(ruleRow(r.p, 'unreachable: covered by ' + by.index + ' ' + by.name, 0, true));
+    else if (same) tb.append(ruleRow(r.p, 'redundant: ' + same.index + ' ' + same.name + ' already does the same', 0, true));
+    else if (r.role === 'not reached') tb.append(ruleRow(r.p, 'not reached: an earlier rule already decides', 0));
+    else tb.append(ruleRow(r.p, single || r.role === 'return' ? r.role : r.role === 'terminal' ? 'decides' : 'applies', single ? 0 : r.pairs + ' of ' + a.cells.length));
+  }
   tbl.append(tb);
   d.append(tbl);
   if (a.cells.some(c => c.e.assumed)) d.append(el('p', { className: 'dim' }, 'Some pairs have no catch-all rule in the export; Allow is assumed there.'));
-  d.append(el('p', { className: 'dim' }, 'Narrow rules with the same action as the catch-all are listed as redundant. Schedules and IPv6 are not evaluated.'));
+  d.append(el('p', { className: 'dim' }, 'Only your own rules are checked for being unreachable or redundant, each against single other rules. Schedules and IPv6 are not evaluated.'));
 }
 
 autoLoad();

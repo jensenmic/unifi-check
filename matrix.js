@@ -40,6 +40,150 @@
 
   const intToIp = n => [24, 16, 8, 0].map(sh => Math.floor(n / Math.pow(2, sh)) % 256).join('.');
 
+  // -------------------------------------------------------- unreachable --
+  // A rule is unreachable when one earlier rule for the same zone pair matches all of its
+  // traffic. Conservative: anything that cannot be proven covered is treated as reachable.
+
+  const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const subset = (a, b) => a.length > 0 && a.every(x => b.includes(x));
+  const within = (r, ranges) => !!r && ranges.some(o => !!o && o.lo <= r.lo && o.hi >= r.hi);
+
+  function parsePorts(s) {
+    return String(s || '').split(',').map(part => {
+      const m = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(part);
+      return m ? { lo: Number(m[1]), hi: Number(m[2] || m[1]) } : null;
+    });
+  }
+
+  function portsCover(a, b) {
+    if (portsAny(a)) return true;
+    if (portsAny(b) || !!a.match_opposite_ports !== !!b.match_opposite_ports) return false;
+    if (a.port_matching_type !== b.port_matching_type) return false;
+    if (a.port_matching_type === 'OBJECT') return !!a.port_group_id && a.port_group_id === b.port_group_id;
+    if (a.match_opposite_ports) return a.port === b.port;
+    const outer = parsePorts(a.port);
+    return parsePorts(b.port).every(r => within(r, outer));
+  }
+
+  function targetCovers(a, b, nets, macNet) {
+    if (a.matching_target === 'ANY') return true;
+    const field = { NETWORK: ['network_ids', 'match_opposite_networks'], CLIENT: ['client_macs', 'match_opposite_clients'],
+      IP: ['ips', 'match_opposite_ips'], WEB: ['web_domains'] };
+    const opposite = s => Object.values(field).some(f => f[1] && s[f[1]]);
+    const [list] = field[a.matching_target] || [];
+    if (opposite(a) || opposite(b)) {
+      return !!list && a.matching_target === b.matching_target && opposite(a) === opposite(b) && sameJson(a[list], b[list]);
+    }
+    const ips = (b.ips || []);
+    if (a.matching_target === 'IP') {
+      const outer = (a.ips || []).map(parseRange);
+      if (b.matching_target === 'IP') return ips.length > 0 && ips.every(s => (a.ips || []).includes(s) || within(parseRange(s), outer));
+      return false;
+    }
+    if (a.matching_target === 'NETWORK') {
+      const ids = a.network_ids || [];
+      if (b.matching_target === 'NETWORK') return subset(b.network_ids || [], ids);
+      if (b.matching_target === 'CLIENT') return subset((b.client_macs || []).map(x => macNet.get(lower(x))), ids);
+      const outer = nets.filter(n => ids.includes(n.id)).map(n => n.range);
+      return b.matching_target === 'IP' && ips.length > 0 && ips.every(s => within(parseRange(s), outer));
+    }
+    if (!list || a.matching_target !== b.matching_target) return false;
+    return subset((b[list] || []).map(lower), (a[list] || []).map(lower));
+  }
+
+  const STATES = ['NEW', 'ESTABLISHED', 'RELATED', 'INVALID'];
+  function statesOf(p) {
+    if (p.connection_state_type === 'CUSTOM') return p.connection_states || [];
+    return isReturnOnly(p) ? ['ESTABLISHED', 'RELATED'] : STATES;
+  }
+
+  function covers(a, b, nets, macNet) {
+    const protocol = a.protocol === 'all' || (a.protocol === b.protocol && !!a.match_opposite_protocol === !!b.match_opposite_protocol) ||
+      (a.protocol === 'tcp_udp' && !a.match_opposite_protocol && !b.match_opposite_protocol && ['tcp', 'udp'].includes(b.protocol));
+    const any = v => !v || v === 'ANY' || v === 'BOTH';
+    return protocol &&
+      (any(a.ip_version) || a.ip_version === b.ip_version) &&
+      (any(a.icmp_typename) || a.icmp_typename === b.icmp_typename) &&
+      (any(a.icmp_v6_typename) || a.icmp_v6_typename === b.icmp_v6_typename) &&
+      (!a.match_ip_sec || !!b.match_ip_sec) &&
+      (!a.schedule || !a.schedule.mode || a.schedule.mode === 'ALWAYS' || sameJson(a.schedule, b.schedule)) &&
+      subset(statesOf(b), statesOf(a)) &&
+      ['source', 'destination'].every(k => targetCovers(a[k], b[k], nets, macNet) && portsCover(a[k], b[k]));
+  }
+
+  // Can both rules match the same traffic? Answers true unless they are provably disjoint.
+  function overlaps(a, b) {
+    const protos = p => p.protocol === 'all' || p.match_opposite_protocol ? null : p.protocol === 'tcp_udp' ? ['tcp', 'udp'] : [p.protocol];
+    const disjoint = (x, y) => !!x && !!y && !x.some(v => y.includes(v));
+    if (disjoint(protos(a), protos(b)) || disjoint(statesOf(a), statesOf(b))) return false;
+    if ([a.ip_version, b.ip_version].sort().join() === 'IPV4,IPV6') return false;
+    return ['source', 'destination'].every(k => {
+      const s = a[k], t = b[k];
+      if (!portsAny(s) && !portsAny(t) && !s.match_opposite_ports && !t.match_opposite_ports &&
+        s.port_matching_type === 'SPECIFIC' && t.port_matching_type === 'SPECIFIC') {
+        const x = parsePorts(s.port), y = parsePorts(t.port);
+        if (x.every(Boolean) && y.every(Boolean) && !x.some(r => y.some(o => r.lo <= o.hi && r.hi >= o.lo))) return false;
+      }
+      if (s.matching_target !== t.matching_target) return true;
+      if (s.matching_target === 'CLIENT' && !s.match_opposite_clients && !t.match_opposite_clients) {
+        return !disjoint((s.client_macs || []).map(lower), (t.client_macs || []).map(lower));
+      }
+      if (s.matching_target === 'NETWORK' && !s.match_opposite_networks && !t.match_opposite_networks) {
+        return !disjoint(s.network_ids || [], t.network_ids || []);
+      }
+      if (s.matching_target === 'IP' && !s.match_opposite_ips && !t.match_opposite_ips) {
+        const x = (s.ips || []).map(parseRange), y = (t.ips || []).map(parseRange);
+        return !(x.every(Boolean) && y.every(Boolean) && !x.some(r => y.some(o => r.lo <= o.hi && r.hi >= o.lo)));
+      }
+      return true;
+    });
+  }
+
+  const onlyInvalid = p => statesOf(p).join() === 'INVALID';
+
+  // Map of redundant policy -> the later policy that would do the same without it: a later rule
+  // with the same action covers it, and no rule in between with another action can take any of
+  // its traffic. Rules that only drop invalid packets are disregarded.
+  function findRedundant(byPair, nets, macNet, unreachable) {
+    const out = new Map();
+    for (const rules of byPair.values()) {
+      const live = rules.filter(p => !unreachable.has(p));
+      live.forEach((p, i) => {
+        if (p.predefined) return;
+        for (const q of live.slice(i + 1)) {
+          if (q.action === p.action) {
+            if (covers(q, p, nets, macNet)) { out.set(p, q); break; }
+          } else if (!onlyInvalid(q) && overlaps(q, p)) break;
+        }
+      });
+    }
+    return out;
+  }
+
+  // Map of unreachable policy -> the earlier policy that covers it. Predefined rules are not
+  // reported: they cannot be edited, and user rules are expected to override them.
+  function findUnreachable(byPair, nets, macNet) {
+    const out = new Map();
+    for (const rules of byPair.values()) {
+      rules.forEach((p, i) => {
+        if (p.predefined) return;
+        const by = rules.slice(0, i).find(a => covers(a, p, nets, macNet));
+        if (by) out.set(p, by);
+      });
+    }
+    return out;
+  }
+
+  // Every rule that targets traffic from S to D, whether or not evaluation gets that far.
+  function rulesFor(model, S, D) {
+    if (S.netId && S.netId === D.netId) return [];
+    return (model.byPair.get(S.zoneId + '>' + D.zoneId) || []).filter(p =>
+      matchSide(p.source, S) !== 'none' && matchSide(p.destination, D) !== 'none');
+  }
+
+  // The user's rules for S -> D that are unreachable or redundant.
+  const flaggedFor = (model, S, D) => rulesFor(model, S, D).filter(p => model.unreachable.has(p) || model.redundant.has(p));
+
   // --------------------------------------------------------------- model --
 
   const lower = s => String(s).toLowerCase();
@@ -114,6 +258,9 @@
       clients.get(props.key)[flag] = true;
     };
     const multicast = n => n >= ipv4ToInt('224.0.0.0') && n <= ipv4ToInt('239.255.255.255');
+    // The console's own address on each network (the host part of ip_subnet) is not a client.
+    const gatewayIps = new Set((Array.isArray(legacy.networks) ? legacy.networks : [])
+      .map(n => ipv4ToInt(String(n.ip_subnet || '').split('/')[0])).filter(ip => ip !== null));
     for (const p of policies) {
       for (const [side, flag] of [[p.source, 'src'], [p.destination, 'dst']]) {
         if (side.matching_target === 'CLIENT' && !side.match_opposite_clients) {
@@ -124,7 +271,7 @@
         } else if (side.matching_target === 'IP' && !side.match_opposite_ips) {
           for (const s of side.ips || []) {
             const r = parseRange(s);
-            if (!r || r.lo !== r.hi || multicast(r.lo)) continue;
+            if (!r || r.lo !== r.hi || multicast(r.lo) || gatewayIps.has(r.lo)) continue;
             const match = [...known.values()].find(c => c.ip === r.lo && c.zoneId === side.zone_id);
             addClient(match || { key: 'ip:' + r.lo, zoneId: side.zone_id, mac: null, ip: r.lo }, flag);
           }
@@ -133,7 +280,10 @@
     }
 
     const tree = buildTree(zones, nets, clients);
-    return { zones, nets, netById, zoneById, policies, byPair, clients, tree, warnings, meta: site.site || {} };
+    const macNet = new Map([...known.values()].map(c => [c.mac, c.netId]));
+    const unreachable = findUnreachable(byPair, nets, macNet);
+    const redundant = findRedundant(byPair, nets, macNet, unreachable);
+    return { zones, nets, netById, zoneById, policies, byPair, unreachable, redundant, clients, tree, warnings, meta: site.site || {} };
   }
 
   function buildTree(zones, nets, clients) {
@@ -265,6 +415,7 @@
     const applied = [];
     let terminal = null;
     for (const p of rules) {
+      if (model.unreachable.has(p)) continue; // never matches; reported separately
       const ms = matchSide(p.source, S), md = matchSide(p.destination, D);
       if (ms === 'none' || md === 'none') continue;
       // Return-only rules never decide new connections, so they neither end nor narrow the evaluation.
@@ -300,5 +451,5 @@
     return { state: 'policies', base: bases.size === 1 ? [...bases][0] : 'mixed', count: ids.size, cells };
   }
 
-  return { parseRange, ipv4ToInt, intToIp, buildModel, matchSide, hasExplicitRule, effect, aggregate, leavesOfVlan, leavesOfZone };
+  return { parseRange, ipv4ToInt, intToIp, buildModel, matchSide, hasExplicitRule, rulesFor, flaggedFor, effect, aggregate, leavesOfVlan, leavesOfZone };
 });

@@ -15,7 +15,7 @@ const pol = (name, index, src, dst, extra = {}) => Object.assign({
   source: Object.assign({ matching_target: 'ANY', port_matching_type: 'ANY' }, src),
   destination: Object.assign({ matching_target: 'ANY', port_matching_type: 'ANY' }, dst),
 }, extra);
-const dflt = (a, b, action) => pol(`default ${a}>${b}`, 2147483647, { zone_id: a }, { zone_id: b }, { action });
+const dflt = (a, b, action) => pol(`default ${a}>${b}`, 2147483647, { zone_id: a }, { zone_id: b }, { action, predefined: true });
 
 function fixture() {
   return {
@@ -143,6 +143,59 @@ test('a client has an explicit rule only for the combinations a rule names it in
   assert.strictEqual(FM.hasExplicitRule(m, client, leaf(m, 'other:' + N.srv)), true);
   assert.strictEqual(FM.hasExplicitRule(m, client, leaf(m, 'other:' + Z.ext)), false); // only zone-wide rules
   assert.strictEqual(FM.hasExplicitRule(m, leaf(m, 'other:' + N.home), leaf(m, 'other:' + N.srv)), false);
+});
+
+test('a rule covered by an earlier one is unreachable; a narrower earlier rule does not hide it', () => {
+  const build = (first, second) => {
+    const d = fixture();
+    d.sites[0].v2.firewall_policies.push(
+      pol('first', 100, { zone_id: Z.srv }, Object.assign({ zone_id: Z.ext }, first), { action: 'BLOCK' }),
+      pol('second', 200, { zone_id: Z.srv }, Object.assign({ zone_id: Z.ext }, second)));
+    const m = FM.buildModel(d);
+    return { m, names: [...m.unreachable.keys()].map(p => p.name) };
+  };
+  const ports = port => ({ port_matching_type: 'SPECIFIC', port });
+  assert.deepStrictEqual(build({}, ports('22')).names, ['second']);
+  assert.deepStrictEqual(build(ports('20-30,443'), ports('22,443')).names, ['second']);
+  assert.deepStrictEqual(build(ports('22'), ports('22,80')).names, []);
+  assert.deepStrictEqual(build(ports('22'), {}).names, []);
+  const { m } = build({}, {});
+  const found = FM.flaggedFor(m, leaf(m, 'other:' + N.srv), leaf(m, 'other:' + Z.ext));
+  assert.deepStrictEqual(found.map(p => p.name), ['first', 'second']); // first: redundant
+  const narrow = build(ports('22'), ports('22')).m;
+  assert.strictEqual(FM.effect(narrow, leaf(narrow, 'other:' + N.srv), leaf(narrow, 'other:' + Z.ext)).applied.some(a => a.p.name === 'second'), false);
+});
+
+test('rules behind a catch-all are still listed for the combination', () => {
+  const d = fixture();
+  d.sites[0].v2.firewall_policies.push(pol('block all', 100, { zone_id: Z.srv }, { zone_id: Z.ext }, { action: 'BLOCK' }));
+  const m = FM.buildModel(d);
+  const S = leaf(m, 'other:' + N.srv), D = leaf(m, 'other:' + Z.ext);
+  assert.deepStrictEqual(FM.effect(m, S, D).applied.map(a => a.p.name), ['block all']);
+  assert.deepStrictEqual(FM.rulesFor(m, S, D).map(p => p.name), ['block all', 'default zone-srv>zone-ext']);
+});
+
+test('a user rule that a later rule with the same action already provides is redundant', () => {
+  const names = (...extra) => {
+    const d = fixture();
+    d.sites[0].v2.firewall_policies.push(...extra);
+    return [...FM.buildModel(d).redundant.keys()].map(p => p.name).filter(n => n !== 'lan to internet'); // redundant in the fixture
+  };
+  const rule = (name, index, action, dst = {}) => pol(name, index, { zone_id: Z.srv }, Object.assign({ zone_id: Z.ext }, dst), { action });
+  const ssh = { port_matching_type: 'SPECIFIC', port: '22' };
+  const web = { port_matching_type: 'SPECIFIC', port: '443' };
+  assert.deepStrictEqual(names(rule('block ssh', 100, 'BLOCK', ssh)), ['block ssh']); // default already blocks
+  assert.deepStrictEqual(names(rule('allow ssh', 100, 'ALLOW', ssh)), []);
+  // an allow in between matters only if it can take the same traffic
+  assert.deepStrictEqual(names(rule('block ssh', 100, 'BLOCK', ssh), rule('allow web', 200, 'ALLOW', web)), ['block ssh']);
+  assert.deepStrictEqual(names(rule('block ssh', 100, 'BLOCK', ssh), rule('allow all', 200, 'ALLOW')), []);
+});
+
+test('a gateway address named by a rule is not listed as a client', () => {
+  const d = fixture();
+  d.sites[0].v2.firewall_policies.push(pol('to gateway', 100, { zone_id: Z.lan },
+    { zone_id: Z.srv, matching_target: 'IP', ips: ['10.0.2.1'] }));
+  assert.deepStrictEqual(vlans(FM.buildModel(d), 'Servers')[0].leaves.map(l => l.label), ['Default']);
 });
 
 test('two devices in the same VLAN are not routed', () => {
