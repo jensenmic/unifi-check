@@ -1,4 +1,4 @@
-<!-- Verified 2026-12-23 against uncommitted tree (no commits yet). -->
+<!-- Verified 2026-12-23 against 7b7fd1d. -->
 
 # unifi
 
