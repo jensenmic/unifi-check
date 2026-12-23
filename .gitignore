@@ -1,0 +1,2 @@
+# Audit exports contain network configuration (redacted, but still sensitive)
+unifi_audit_*.json
