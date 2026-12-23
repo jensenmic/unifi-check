@@ -184,6 +184,120 @@
   // The user's rules for S -> D that are unreachable or redundant.
   const flaggedFor = (model, S, D) => rulesFor(model, S, D).filter(p => model.unreachable.has(p) || model.redundant.has(p));
 
+  // --------------------------------------------------------------- trust --
+
+  const LEVELS = ['untrusted', 'limited', 'trusted', 'protected', 'admin']; // lowest first
+  const IOT_VENDOR_RE = /sonos|miele|liebherr|philips lighting|signify|ajax|espressif|tuya|shelly|ring llc|nest labs/i;
+  const UNTRUSTED_NAME_RE = /guest|hotspot/i;
+  const LIMITED_NAME_RE = /iot|internet.?of.?things|unsecure|untrusted|camera|security|dmz/i;
+  const ADMIN_NAME_RE = /management|mgmt/i;
+  const PROTECTED_NAME_RE = /server|storage|\bsrv\b|\bnas\b|backup/i;
+
+  // A first guess only; the user corrects it on the Networks page.
+  function guessTrust(zoneName, net, vendors) {
+    const names = zoneName + ' ' + (net ? net.name : '');
+    if (lower(zoneName) === 'external' || UNTRUSTED_NAME_RE.test(names) || (net && net.guest)) return 'untrusted';
+    if (lower(zoneName) === 'gateway' || ADMIN_NAME_RE.test(names)) return 'admin';
+    if (LIMITED_NAME_RE.test(names)) return 'limited';
+    if (PROTECTED_NAME_RE.test(names)) return 'protected';
+    const iot = vendors.filter(v => IOT_VENDOR_RE.test(v)).length;
+    return iot * 2 > vendors.length ? 'limited' : 'trusted';
+  }
+
+  // One entry per network, plus one per zone that has no network of its own.
+  function guessAll(zones, nets, vendorsByNet) {
+    const out = new Map();
+    for (const z of zones) {
+      const own = nets.filter(n => n.zoneId === z.id);
+      for (const n of own) out.set(n.id, guessTrust(z.name, n, vendorsByNet.get(n.id) || []));
+      if (!own.length) out.set('zone:' + z.id, guessTrust(z.name, null, []));
+    }
+    return out;
+  }
+
+  // overrides: {key: level} chosen by the user; anything else keeps the guess.
+  function setTrust(model, overrides) {
+    model.trust = new Map([...model.guesses].map(([k, v]) => [k, overrides && LEVELS.includes(overrides[k]) ? overrides[k] : v]));
+  }
+
+  function levelOf(model, leaf) {
+    const key = leaf.netId || 'zone:' + leaf.zoneId;
+    if (model.trust.has(key)) return LEVELS.indexOf(model.trust.get(key));
+    // Listed directly under a zone with several networks: assume the least trusted of them.
+    return Math.min(...model.nets.filter(n => n.zoneId === leaf.zoneId).map(n => LEVELS.indexOf(model.trust.get(n.id))));
+  }
+
+  // ------------------------------------------------------- upward access --
+
+  const ADMIN_PORTS = [22, 80, 443]; // SSH and the web interface
+
+  function portMatches(model, side, port) {
+    if (portsAny(side)) return true;
+    const list = side.port_matching_type === 'OBJECT' ? model.portGroups.get(side.port_group_id) : side.port;
+    if (list === undefined) return false;
+    return parsePorts(list).some(r => r && port >= r.lo && port <= r.hi) !== !!side.match_opposite_ports;
+  }
+
+  // Can S open a new TCP connection to this port on D?
+  function reachesPort(model, S, D, port) {
+    for (const p of model.byPair.get(S.zoneId + '>' + D.zoneId) || []) {
+      if (!['all', 'tcp', 'tcp_udp'].includes(p.protocol) || p.ip_version === 'IPV6' || !statesOf(p).includes('NEW')) continue;
+      const ms = matchSide(p.source, S), md = matchSide(p.destination, D);
+      if (ms === 'none' || md === 'none' || !portsAny(p.source) || !portMatches(model, p.destination, port)) continue;
+      if (!isBlockAction(p.action)) return true;
+      if (ms === 'all' && md === 'all') return false;
+    }
+    return true; // no rule in the export decides it: allow is assumed, as elsewhere
+  }
+
+  // New connections from a less trusted S into a more trusted D: 'red' (broadly open),
+  // 'amber' (specific traffic only) or null. Protected (servers) differs in two ways: specific
+  // access from Trusted is normal use, and Protected opening connections to Trusted is flagged,
+  // because that is the path a compromised server would take. The gateway serves DNS, DHCP and the like to
+  // everyone, so there only untrusted or limited devices reaching SSH or the web UI count.
+  function upward(model, S, D) {
+    const from = levelOf(model, S), to = levelOf(model, D);
+    const trusted = LEVELS.indexOf('trusted'), guarded = LEVELS.indexOf('protected');
+    const outOfProtected = from === guarded && to === trusted;
+    if (!(from < to) && !outOfProtected) return null;
+    const e = effect(model, S, D);
+    if (e.state === 'same') return null;
+    if (lower(model.zoneById.get(D.zoneId).name) === 'gateway') {
+      if (from > LEVELS.indexOf('limited')) return null;
+      if (e.state === 'allow') return 'red';
+      return ADMIN_PORTS.some(port => reachesPort(model, S, D, port)) ? 'amber' : null;
+    }
+    if (e.state === 'allow' || (e.state === 'policies' && e.base === 'allow')) return 'red';
+    const opens = e.state === 'policies' && e.deciding.some(p => !isBlockAction(p.action) && statesOf(p).includes('NEW'));
+    return opens && !(from === trusted && to === guarded) ? 'amber' : null;
+  }
+
+  // ------------------------------------------------------------ intended --
+  // The user can mark a finding as intended. The key includes the rules behind it, so the
+  // finding comes back if they, or the severity, change.
+
+  const ruleShape = p => [p._id, p.action, p.protocol, p.connection_state_type, p.source, p.destination];
+  const ruleKey = p => 'rule:' + JSON.stringify(ruleShape(p));
+  function accessKey(model, s, d, severity) {
+    const allows = effect(model, s, d).applied.filter(a => !isBlockAction(a.p.action) && a.role !== 'return');
+    return 'access:' + JSON.stringify([s.id, d.id, severity, allows.map(a => ruleShape(a.p))]);
+  }
+
+  // Worst upward access among all leaf pairs behind a cell, with the pairs concerned.
+  // Pairs marked as intended are returned, but do not count towards the severity.
+  function upwardFor(model, sLeaves, dLeaves) {
+    const pairs = [];
+    for (const s of sLeaves) for (const d of dLeaves) {
+      const severity = upward(model, s, d);
+      if (!severity) continue;
+      const key = accessKey(model, s, d, severity);
+      pairs.push({ s, d, severity, key, intended: model.intended.has(key) });
+    }
+    const open = pairs.filter(p => !p.intended);
+    const severity = open.some(p => p.severity === 'red') ? 'red' : open.length ? 'amber' : null;
+    return { severity, pairs };
+  }
+
   // --------------------------------------------------------------- model --
 
   const lower = s => String(s).toLowerCase();
@@ -214,7 +328,8 @@
         const z = zones.find(zz => zz.networkIds.includes(n._id));
         const zoneId = z ? z.id : n.firewall_zone_id;
         const range = parseRange(n.ip_subnet);
-        return { id: n._id, name: n.name, vlan: n.vlan_enabled === false ? null : (n.vlan ?? null), zoneId, range };
+        return { id: n._id, name: n.name, vlan: n.vlan_enabled === false ? null : (n.vlan ?? null), zoneId, range,
+          subnet: n.ip_subnet || null, guest: n.purpose === 'guest', dhcpGuard: n.dhcpguard_enabled };
       })
       .filter(n => zoneById.has(n.zoneId));
     const netById = new Map(nets.map(n => [n.id, n]));
@@ -283,7 +398,16 @@
     const macNet = new Map([...known.values()].map(c => [c.mac, c.netId]));
     const unreachable = findUnreachable(byPair, nets, macNet);
     const redundant = findRedundant(byPair, nets, macNet, unreachable);
-    return { zones, nets, netById, zoneById, policies, byPair, unreachable, redundant, clients, tree, warnings, meta: site.site || {} };
+    const vendorsByNet = new Map(), clientCount = new Map();
+    for (const c of Array.isArray(legacy.clients) ? legacy.clients : []) {
+      if (!vendorsByNet.has(c.network_id)) vendorsByNet.set(c.network_id, []);
+      vendorsByNet.get(c.network_id).push(c.oui || '');
+    }
+    for (const [id, list] of vendorsByNet) clientCount.set(id, list.length);
+    const guesses = guessAll(zones, nets, vendorsByNet);
+    const portGroups = new Map((Array.isArray(legacy.firewall_groups) ? legacy.firewall_groups : [])
+      .filter(g => g.group_type === 'port-group').map(g => [g._id, (g.group_members || []).join(',')]));
+    return { intended: new Set(), guesses, trust: new Map(guesses), portGroups, clientCount, hasClients: Array.isArray(legacy.clients), zones, nets, netById, zoneById, policies, byPair, unreachable, redundant, clients, tree, warnings, meta: site.site || {} };
   }
 
   function buildTree(zones, nets, clients) {
@@ -451,5 +575,5 @@
     return { state: 'policies', base: bases.size === 1 ? [...bases][0] : 'mixed', count: ids.size, cells };
   }
 
-  return { parseRange, ipv4ToInt, intToIp, buildModel, matchSide, hasExplicitRule, rulesFor, flaggedFor, effect, aggregate, leavesOfVlan, leavesOfZone };
+  return { ruleKey, LEVELS, setTrust, upward, upwardFor, parseRange, ipv4ToInt, intToIp, buildModel, matchSide, hasExplicitRule, rulesFor, flaggedFor, effect, aggregate, leavesOfVlan, leavesOfZone };
 });

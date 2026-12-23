@@ -52,6 +52,17 @@
   td.policies.b-allow { background: var(--allow); color: var(--allow-fg); }
   td.policies.b-block { background: var(--block); color: var(--block-fg); }
   .warn { color: #e00000; font-weight: 800; font-size: 15px; margin-left: 4px; }
+  .warn.amber { color: #d98200; }
+  .ok { color: var(--muted); margin-left: 4px; }
+  #detail button { font-size: 11px; padding: 1px 8px; margin-left: 8px; }
+  nav { display: flex; gap: 4px; padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  nav a { padding: 8px 14px; color: var(--muted); text-decoration: none; border-bottom: 3px solid transparent; }
+  nav a.on { color: var(--fg); font-weight: 600; border-bottom-color: var(--mixed-fg); }
+  [hidden] { display: none !important; }
+  #networks { padding: 4px 16px 24px; }
+  #networks h2 { font-size: 14px; }
+  #networks th, #networks td { text-align: left; padding: 6px 10px; }
+  select { font: inherit; background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; }
   td.policies.b-mixed { background: var(--mixed); color: var(--mixed-fg); }
   td.same { background: repeating-linear-gradient(45deg, var(--same), var(--same) 4px, transparent 4px, transparent 8px); color: var(--muted); cursor: default; }
   td.none { background: var(--same); cursor: default; }
@@ -71,12 +82,20 @@
   <h1>Firewall policy matrix</h1>
   <span class="meta" id="meta">Loading…</span>
   <div class="bar">
+    <span id="levels">
     <button id="lvl-zone" title="Collapse everything to zones">Zones</button>
     <button id="lvl-vlan" title="Zones with VLANs">VLANs</button>
     <button id="lvl-all" title="Show clients that policies name">Clients</button>
+    </span>
     <label class="btn">Choose file…<input type="file" id="file" accept=".json,application/json"></label>
   </div>
 </header>
+<nav>
+  <a href="#matrix-page" id="tab-matrix">Firewall policy Matrix</a>
+  <a href="#networks-page" id="tab-networks">Networks</a>
+</nav>
+<div id="notice"></div>
+<div id="matrix-view">
 <div class="legend">
   <span><span class="sw" style="background:var(--allow)"></span>Allow all</span>
   <span><span class="sw" style="background:var(--block)"></span>Block all</span>
@@ -84,13 +103,16 @@
   <span>Policies · N: tint = default action, N = rules that change it</span>
   <span><span class="sw" style="background:var(--mixed)"></span>Policies, mixed defaults</span>
   <span><span class="warn">!</span> One of your rules is unreachable (never matches) or redundant (removing it changes nothing)</span>
+  <span><span class="warn">!</span> Risky access, such as from a less trusted to a more trusted level: broad; <span class="warn amber">!</span> specific access only</span>
+  <span><span class="ok">✓</span> Marked as intended (click the cell to undo)</span>
   <span><span class="sw" style="background:repeating-linear-gradient(45deg,var(--same),var(--same) 3px,transparent 3px,transparent 6px)"></span>Same VLAN (not routed)</span>
   <span><span class="sw" style="background:var(--same)"></span>Client with no rule of its own for this combination</span>
   <span>Rows = Source, columns = Destination. Click a zone or VLAN header to collapse it; click a cell for details.</span>
 </div>
-<div id="notice"></div>
 <div id="wrap"><table id="matrix"></table></div>
 <section id="detail"><span class="dim">Select a cell to see the policies behind it.</span></section>
+</div>
+<div id="networks" hidden></div>
 <script src="matrix.js"></script>
 <script>
 'use strict';
@@ -139,13 +161,17 @@ function load(text, name) {
   try {
     const data = JSON.parse(text);
     model = FM.buildModel(data);
+    FM.setTrust(model, savedTrust());
+    model.intended = savedIntended();
     const gen = data.export_meta && data.export_meta.generated;
     $('meta').textContent = name + (gen ? ' · generated ' + gen : '') + ' · ' + model.policies.length + ' active policies';
     notice(model.warnings.length ? model.warnings.slice(0, 5).join('\n') + (model.warnings.length > 5 ? '\n… ' + (model.warnings.length - 5) + ' more' : '') : '', true);
     setLevel('all');
+    renderNetworks();
   } catch (e) {
     model = null;
     $('matrix').replaceChildren();
+    $('networks').replaceChildren();
     $('meta').textContent = name;
     notice(name + ': ' + e.message);
   }
@@ -159,6 +185,83 @@ $('file').addEventListener('change', e => {
   rd.readAsText(f);
   e.target.value = '';
 });
+
+// ------------------------------------------------------------------- pages --
+
+function showPage() {
+  const nets = location.hash === '#networks-page';
+  $('matrix-view').hidden = nets;
+  $('levels').hidden = nets;
+  $('networks').hidden = !nets;
+  $('tab-matrix').className = nets ? '' : 'on';
+  $('tab-networks').className = nets ? 'on' : '';
+  if (!nets) render(); // header offsets can only be measured while visible
+}
+window.addEventListener('hashchange', showPage);
+
+// Trust levels are kept in this browser only; the export is never written to.
+function savedTrust() {
+  try { return JSON.parse(localStorage.getItem('unifi-trust')) || {}; } catch (e) { return {}; }
+}
+
+function savedIntended() {
+  try { return new Set(JSON.parse(localStorage.getItem('unifi-intended')) || []); } catch (e) { return new Set(); }
+}
+
+// Mark or unmark findings, then redraw the matrix and the open cell.
+function setIntended(keys, on) {
+  for (const k of keys) on ? model.intended.add(k) : model.intended.delete(k);
+  try { localStorage.setItem('unifi-intended', JSON.stringify([...model.intended])); } catch (e) { notice('The browser would not save the mark.'); }
+  const at = selected;
+  render();
+  const td = at && document.querySelector('td[data-r="' + at.r + '"][data-c="' + at.c + '"]');
+  if (td) td.click();
+}
+
+function intendedButton(keys, on) {
+  return el('button', { onclick: () => setIntended(keys, !on) }, on ? 'Undo intended' : 'Mark as intended');
+}
+
+const title = s => s[0].toUpperCase() + s.slice(1);
+
+function trustSelect(key) {
+  const sel = el('select', {}, el('option', { value: '' }, 'Guess: ' + title(model.guesses.get(key))),
+    ...FM.LEVELS.map(l => el('option', { value: l }, title(l))));
+  sel.value = savedTrust()[key] || '';
+  sel.onchange = () => {
+    const all = savedTrust();
+    if (sel.value) all[key] = sel.value; else delete all[key];
+    try { localStorage.setItem('unifi-trust', JSON.stringify(all)); } catch (e) { notice('The browser would not save the trust level.'); }
+    FM.setTrust(model, all);
+    selected = null;
+    $('detail').replaceChildren(el('span', { className: 'dim' }, 'Select a cell to see the policies behind it.'));
+    render();
+  };
+  return sel;
+}
+
+function simpleTable(headings, rows) {
+  return el('table', {}, el('thead', {}, el('tr', {}, ...headings.map(x => el('th', {}, x)))),
+    el('tbody', {}, ...rows.map(r => el('tr', {}, ...r.map(c => el('td', {}, c))))));
+}
+
+function renderNetworks() {
+  const guard = n => n.dhcpGuard === true ? 'On' :
+    el('span', {}, n.dhcpGuard === false ? 'Off' : 'Not in export', el('span', { className: 'warn' }, '!'));
+  const zoneName = n => model.zoneById.get(n.zoneId).name;
+  const nets = model.zones.flatMap(z => model.nets.filter(n => n.zoneId === z.id));
+  const bare = model.zones.filter(z => !model.nets.some(n => n.zoneId === z.id));
+  const off = nets.filter(n => n.dhcpGuard !== true).length;
+  $('networks').replaceChildren(
+    el('h2', {}, 'Networks'),
+    el('p', {}, off ? off + ' of ' + nets.length + ' networks do not have DHCP guarding on.' : 'DHCP guarding is on for all ' + nets.length + ' networks.'),
+    simpleTable(['Network', 'Zone', 'VLAN', 'Subnet', 'Clients', 'DHCP guarding', 'Trust level'],
+      nets.map(n => [n.name, zoneName(n), n.vlan ? String(n.vlan) : '', n.subnet || '',
+        model.hasClients ? String(model.clientCount.get(n.id) || 0) : '?', guard(n), trustSelect(n.id)])),
+    el('h2', {}, 'Zones without a network'),
+    simpleTable(['Zone', 'Trust level'], bare.map(z => [z.name, trustSelect('zone:' + z.id)])),
+    el('p', { className: 'dim' }, 'Lowest to highest: Untrusted, Limited, Trusted, Protected, Admin. The matrix flags new connections that go upward. Protected is for servers: specific ports from Trusted are not flagged, but connections from Protected to Trusted are. Levels are saved in this browser.'));
+}
 
 // -------------------------------------------------------------- collapsing --
 
@@ -280,12 +383,15 @@ function render() {
       }
       const td = el('td', { className: 'cell ' + a.state + (a.state === 'policies' ? ' b-' + a.base : '') }, cellLabel(a));
       td.title = row.path + '  →  ' + col.path + '\n' + cellLabel(a);
-      const dead = [...new Set(row.leaves.flatMap(x => col.leaves.flatMap(y => FM.flaggedFor(model, x, y))))];
-      if (dead.length) {
-        td.append(el('span', { className: 'warn' }, '!'));
-        td.title += '\nUnreachable or redundant: ' + dead.map(p => p.name).join(', ');
-      }
-      if (a.state !== 'same') td.onclick = () => select(row, col, td, a, dead);
+      const flagged = [...new Set(row.leaves.flatMap(x => col.leaves.flatMap(y => FM.flaggedFor(model, x, y))))];
+      const dead = flagged.filter(p => !model.intended.has(FM.ruleKey(p)));
+      const up = FM.upwardFor(model, row.leaves, col.leaves);
+      const severity = dead.length ? 'red' : up.severity;
+      if (severity) td.append(el('span', { className: 'warn ' + severity }, '!'));
+      else if (flagged.length || up.pairs.length) td.append(el('span', { className: 'ok' }, '✓'));
+      if (dead.length) td.title += '\nUnreachable or redundant: ' + dead.map(p => p.name).join(', ');
+      if (up.severity) td.title += '\nRisky access between trust levels';
+      if (a.state !== 'same') td.onclick = () => select(row, col, td, a, flagged, up);
       if (selected && selected.r === ri && selected.c === ci) td.classList.add('sel');
       td.dataset.r = ri; td.dataset.c = ci;
       tr.append(td);
@@ -299,11 +405,11 @@ function render() {
   for (const r of rows) { for (const c of r.cells) c.style.top = top + 'px'; top += r.offsetHeight || 24; }
 }
 
-function select(row, col, td, a, dead) {
+function select(row, col, td, a, flagged, up) {
   document.querySelectorAll('td.sel').forEach(x => x.classList.remove('sel'));
   td.classList.add('sel');
   selected = { r: +td.dataset.r, c: +td.dataset.c };
-  showDetail(row, col, a, dead);
+  showDetail(row, col, a, flagged, up);
 }
 
 function portsText(s) { return s.port_matching_type === 'SPECIFIC' || s.port ? (s.port || '') : ''; }
@@ -319,18 +425,45 @@ function targetText(s) {
   return bits.join(' ');
 }
 
+function flagMark(p) {
+  const key = FM.ruleKey(p), intended = model.intended.has(key);
+  return el('span', {}, el('span', { className: intended ? 'ok' : 'warn' }, intended ? '✓' : '!'), intendedButton([key], intended));
+}
+
 function ruleRow(p, role, pairs, flagged) {
   if (role === 'redundant') role = 'same as catch-all';
   const tr = el('tr');
   const ret = p.connection_state_type === 'RESPOND_ONLY' && p.action === 'ALLOW';
   const act = el('span', { className: 'pill ' + (ret ? 'return' : p.action === 'ALLOW' ? 'allow' : 'block') }, ret ? 'ALLOW RETURN' : p.action);
-  tr.append(el('td', {}, String(p.index)), el('td', {}, p.name + (p.predefined ? ' (predefined)' : ''), flagged ? el('span', { className: 'warn' }, '!') : ''),
+  tr.append(el('td', {}, String(p.index)), el('td', {}, p.name + (p.predefined ? ' (predefined)' : ''), flagged ? flagMark(p) : ''),
     el('td', {}, act), el('td', {}, p.protocol), el('td', {}, targetText(p.source)), el('td', {}, targetText(p.destination)),
     el('td', { className: role === 'same as catch-all' || role.startsWith('not reached') ? 'dim' : '' }, role + (pairs ? ' · ' + pairs + ' pair(s)' : '')));
   return tr;
 }
 
-function showDetail(row, col, a, dead) {
+function upwardText(up) {
+  const name = l => {
+    const net = model.netById.get(l.netId), zone = model.zoneById.get(l.zoneId).name;
+    const key = l.netId || 'zone:' + l.zoneId;
+    const what = l.kind === 'client' ? l.label : net ? net.name : zone;
+    return what + (model.trust.has(key) ? ' (' + model.trust.get(key) + ')' : '');
+  };
+  // One line per distinct finding; devices sharing a name are marked together.
+  const lines = new Map();
+  for (const p of up.pairs) {
+    const text = name(p.s) + ' → ' + name(p.d);
+    const id = text + '|' + p.severity + '|' + p.intended;
+    if (!lines.has(id)) lines.set(id, { text, severity: p.severity, intended: p.intended, keys: [] });
+    lines.get(id).keys.push(p.key);
+  }
+  return [...lines.values()].sort((x, y) => x.intended - y.intended || (x.severity === 'red' ? 0 : 1) - (y.severity === 'red' ? 0 : 1))
+    .map(l => el('p', { className: l.intended ? 'dim' : '' },
+      el('span', { className: l.intended ? 'ok' : 'warn ' + l.severity }, l.intended ? '✓' : '!'),
+      (l.intended ? ' Intended: ' : l.severity === 'red' ? ' Broad access: ' : ' Specific access: ') + l.text,
+      intendedButton(l.keys, l.intended)));
+}
+
+function showDetail(row, col, a, flagged, up) {
   const d = $('detail');
   d.replaceChildren(el('h2', {}, row.path + '  →  ' + col.path), el('div', {}, 'Result: ' + cellLabel(a) +
     (a.state === 'policies' ? (a.base === 'mixed' ? ' (defaults differ between devices)' : ' (default ' + a.base + ')') : '')));
@@ -360,11 +493,12 @@ function showDetail(row, col, a, dead) {
     else tb.append(ruleRow(r.p, single || r.role === 'return' ? r.role : r.role === 'terminal' ? 'decides' : 'applies', single ? 0 : r.pairs + ' of ' + a.cells.length));
   }
   tbl.append(tb);
-  d.append(tbl);
+  d.append(...upwardText(up), tbl);
   if (a.cells.some(c => c.e.assumed)) d.append(el('p', { className: 'dim' }, 'Some pairs have no catch-all rule in the export; Allow is assumed there.'));
   d.append(el('p', { className: 'dim' }, 'Only your own rules are checked for being unreachable or redundant, each against single other rules. Schedules and IPv6 are not evaluated.'));
 }
 
+showPage();
 autoLoad();
 </script>
 </body>

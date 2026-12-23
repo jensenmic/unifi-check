@@ -198,6 +198,69 @@ test('a gateway address named by a rule is not listed as a client', () => {
   assert.deepStrictEqual(vlans(FM.buildModel(d), 'Servers')[0].leaves.map(l => l.label), ['Default']);
 });
 
+test('trust levels are guessed from names and can be overridden', () => {
+  const m = model();
+  assert.strictEqual(m.trust.get(N.home), 'trusted');
+  assert.strictEqual(m.trust.get('zone:' + Z.ext), 'untrusted');
+  FM.setTrust(m, { [N.home]: 'limited', [N.srv]: 'nonsense' });
+  assert.strictEqual(m.trust.get(N.home), 'limited');
+  assert.strictEqual(m.trust.get(N.srv), 'protected'); // zone 'Servers'
+});
+
+test('upward access: amber for a specific allow, red when broadly open, nothing downward or blocked', () => {
+  const m = model();
+  FM.setTrust(m, { [N.home]: 'limited' });
+  const home = leaf(m, 'other:' + N.home), srv = leaf(m, 'other:' + N.srv);
+  assert.strictEqual(FM.upward(m, home, srv), null); // blocked
+  assert.strictEqual(FM.upward(m, leaf(m, 'mac:' + MAC.toLowerCase()), srv), 'amber'); // ssh only
+  assert.strictEqual(FM.upward(m, m.tree.find(z => z.name === 'Lan').vlans[0].leaves.find(l => l.ip !== null), srv), 'red');
+  assert.strictEqual(FM.upward(m, srv, home), null); // downward
+});
+
+test('gateway: only untrusted or limited devices reaching SSH or the web UI are flagged', () => {
+  const flag = block => {
+    const d = fixture();
+    d.sites[0].v2.firewall_zones.push({ _id: 'gw', name: 'Gateway' });
+    d.sites[0].legacy.firewall_groups = [{ _id: 'g', group_type: 'port-group', group_members: ['22', '80', '443'] }];
+    d.sites[0].v2.firewall_policies.push(dflt(Z.lan, 'gw', 'ALLOW'));
+    if (block) d.sites[0].v2.firewall_policies.push(pol('no admin', 100, { zone_id: Z.lan },
+      { zone_id: 'gw', port_matching_type: 'OBJECT', port_group_id: 'g' }, { action: 'BLOCK', protocol: 'tcp' }));
+    const m = FM.buildModel(d);
+    FM.setTrust(m, { [N.home]: 'limited' });
+    return FM.upward(m, leaf(m, 'other:' + N.home), leaf(m, 'other:gw'));
+  };
+  assert.strictEqual(flag(false), 'red');
+  assert.strictEqual(flag(true), null);
+});
+
+test('protected: specific access from trusted is normal, and connections out to trusted are flagged', () => {
+  const m = model();
+  const client = leaf(m, 'mac:' + MAC.toLowerCase()), srv = leaf(m, 'other:' + N.srv);
+  const host = m.tree.find(z => z.name === 'Lan').vlans[0].leaves.find(l => l.ip !== null);
+  assert.strictEqual(FM.upward(m, client, srv), null); // trusted -> protected, ssh only
+  assert.strictEqual(FM.upward(m, host, srv), 'red'); // everything allowed
+  const d = fixture();
+  d.sites[0].v2.firewall_policies.push(pol('srv out', 100, { zone_id: Z.srv }, { zone_id: Z.lan }));
+  const out = FM.buildModel(d);
+  assert.strictEqual(FM.upward(out, leaf(out, 'other:' + N.srv), leaf(out, 'other:' + N.home)), 'red');
+});
+
+test('an intended finding stops counting until the rules behind it change', () => {
+  const run = (port, intended) => {
+    const d = fixture();
+    d.sites[0].v2.firewall_policies.find(p => p.name === 'ssh from client').destination.port = port;
+    const m = FM.buildModel(d);
+    FM.setTrust(m, { [N.home]: 'limited' });
+    m.intended = new Set(intended);
+    return FM.upwardFor(m, [leaf(m, 'mac:' + MAC.toLowerCase())], [leaf(m, 'other:' + N.srv)]);
+  };
+  const first = run('22');
+  assert.strictEqual(first.severity, 'amber');
+  const keys = first.pairs.map(p => p.key);
+  assert.strictEqual(run('22', keys).severity, null);
+  assert.strictEqual(run('22,23', keys).severity, 'amber');
+});
+
 test('two devices in the same VLAN are not routed', () => {
   const m = model();
   assert.strictEqual(FM.effect(m, leaf(m, 'other:' + N.home), leaf(m, 'mac:' + MAC.toLowerCase())).state, 'same');
