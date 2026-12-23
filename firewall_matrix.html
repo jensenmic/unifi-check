@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UniFi firewall policy matrix</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --fg: #1d2330; --muted: #5d6677; --line: #cdd3df; --panel: #fff;
+    --allow: #d9f2e1; --allow-fg: #12602e; --block: #f9dcdc; --block-fg: #8a1c1c;
+    --mixed: #e9e4f7; --mixed-fg: #4a3a8a; --same: #eceef3;
+    --zone: #dbe3f3; --vlan: #e8edf8; --leaf: #f3f5fb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171d; --fg: #e6e9f0; --muted: #9aa3b5; --line: #343b4a; --panel: #1c2028;
+      --allow: #17382374; --allow-fg: #8fdca8; --block: #4a1f1f80; --block-fg: #f2a3a3;
+      --mixed: #2c2850; --mixed-fg: #c3b8f5; --same: #232733;
+      --zone: #2a3550; --vlan: #242c42; --leaf: #1f2433;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.35 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  header { padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; }
+  h1 { font-size: 16px; margin: 0; }
+  .meta { color: var(--muted); }
+  .bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-left: auto; }
+  button, label.btn { font: inherit; padding: 4px 10px; border: 1px solid var(--line); background: var(--panel); color: var(--fg); border-radius: 6px; cursor: pointer; }
+  button:hover, label.btn:hover { border-color: var(--muted); }
+  input[type=file] { display: none; }
+  .legend { display: flex; gap: 12px; padding: 8px 16px; color: var(--muted); flex-wrap: wrap; }
+  .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 4px; border: 1px solid var(--line); }
+  #notice { margin: 8px 16px; padding: 8px 12px; border-radius: 6px; background: var(--block); color: var(--block-fg); display: none; white-space: pre-wrap; }
+  #notice.info { background: var(--mixed); color: var(--mixed-fg); }
+  #wrap { overflow: auto; padding: 0 16px 16px; max-height: 70vh; }
+  table { border-collapse: separate; border-spacing: 0; }
+  th, td { border: 1px solid var(--line); padding: 4px 6px; text-align: center; }
+  th { font-weight: 600; background: var(--leaf); position: relative; }
+  th.zone { background: var(--zone); } th.vlan { background: var(--vlan); }
+  th.toggle { cursor: pointer; } th.toggle:hover { filter: brightness(0.95); }
+  th.col { min-width: 70px; max-width: 110px; word-break: break-all; font-weight: 500; font-size: 11px; }
+  th small { display: block; color: var(--muted); font-weight: 400; }
+  thead th { position: sticky; z-index: 2; }
+  td.cell { cursor: pointer; min-width: 70px; font-size: 11px; }
+  td.allow { background: var(--allow); color: var(--allow-fg); }
+  td.block { background: var(--block); color: var(--block-fg); }
+  td.policies.b-allow { background: var(--allow); color: var(--allow-fg); box-shadow: inset 0 0 0 2px var(--mixed-fg); }
+  td.policies.b-block { background: var(--block); color: var(--block-fg); box-shadow: inset 0 0 0 2px var(--mixed-fg); }
+  td.policies.b-mixed { background: var(--mixed); color: var(--mixed-fg); }
+  td.same { background: repeating-linear-gradient(45deg, var(--same), var(--same) 4px, transparent 4px, transparent 8px); color: var(--muted); cursor: default; }
+  td.sel { outline: 3px solid #e0a100; outline-offset: -3px; }
+  #detail { margin: 0 16px 24px; padding: 12px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  #detail h2 { font-size: 14px; margin: 0 0 6px; }
+  #detail table { width: 100%; text-align: left; }
+  #detail th, #detail td { text-align: left; font-weight: 400; background: none; position: static; }
+  #detail th { font-weight: 600; color: var(--muted); }
+  .pill { padding: 1px 6px; border-radius: 9px; font-size: 11px; }
+  .pill.allow { background: var(--allow); color: var(--allow-fg); } .pill.block { background: var(--block); color: var(--block-fg); }
+  .dim { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Firewall policy matrix</h1>
+  <span class="meta" id="meta">Loading…</span>
+  <div class="bar">
+    <button id="lvl-zone" title="Collapse everything to zones">Zones</button>
+    <button id="lvl-vlan" title="Zones with VLANs">VLANs</button>
+    <button id="lvl-all" title="Show unnamed devices and clients">Clients</button>
+    <label class="btn">Choose file…<input type="file" id="file" accept=".json,application/json"></label>
+  </div>
+</header>
+<div class="legend">
+  <span><span class="sw" style="background:var(--allow)"></span>Allow all</span>
+  <span><span class="sw" style="background:var(--block)"></span>Block all</span>
+  <span><span class="sw" style="background:var(--allow);box-shadow:inset 0 0 0 2px var(--mixed-fg)"></span><span class="sw" style="background:var(--block);box-shadow:inset 0 0 0 2px var(--mixed-fg)"></span>Policies (outline, tint = default action; number = rules that change it)</span>
+  <span><span class="sw" style="background:var(--mixed)"></span>Policies, mixed defaults</span>
+  <span><span class="sw" style="background:repeating-linear-gradient(45deg,var(--same),var(--same) 3px,transparent 3px,transparent 6px)"></span>Same VLAN (not routed)</span>
+  <span>Rows = Source, columns = Destination. Click a zone or VLAN header to collapse it; click a cell for details.</span>
+</div>
+<div id="notice"></div>
+<div id="wrap"><table id="matrix"></table></div>
+<section id="detail"><span class="dim">Select a cell to see the policies behind it.</span></section>
+<script src="matrix.js"></script>
+<script>
+'use strict';
+const FM = window.FirewallMatrix;
+const $ = id => document.getElementById(id);
+let model = null, collapsed = new Set(), selected = null;
+
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  Object.assign(e, props || {});
+  for (const k of kids) e.append(k);
+  return e;
+}
+function notice(msg, info) {
+  const n = $('notice');
+  n.textContent = msg || '';
+  n.className = info ? 'info' : '';
+  n.style.display = msg ? 'block' : 'none';
+}
+
+// ---------------------------------------------------------------- loading --
+
+async function autoLoad() {
+  let info;
+  try {
+    const r = await fetch('/api/latest');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    info = await r.json();
+  } catch (e) {
+    $('meta').textContent = 'Not served by serve_matrix.py';
+    notice('Cannot scan for audit files (' + e.message + '). Start `python3 serve_matrix.py` in the folder holding the exports, or choose a file.');
+    return;
+  }
+  if (!info.latest) {
+    $('meta').textContent = 'No audit file found';
+    notice('No file named unifi_audit_YYYY-MM-DD.json or unifi-audit-YYYY-MM-DD.json (valid date) in ' + info.directory + '. Choose a file instead.');
+    return;
+  }
+  const r = await fetch('/api/file/' + encodeURIComponent(info.latest.name));
+  if (!r.ok) { notice('Could not read ' + info.latest.name); return; }
+  load(await r.text(), info.latest.name);
+  if (info.note) notice(info.note, true);
+}
+
+function load(text, name) {
+  try {
+    const data = JSON.parse(text);
+    model = FM.buildModel(data);
+    const gen = data.export_meta && data.export_meta.generated;
+    $('meta').textContent = name + (gen ? ' · generated ' + gen : '') + ' · ' + model.policies.length + ' active policies';
+    notice(model.warnings.length ? model.warnings.slice(0, 5).join('\n') + (model.warnings.length > 5 ? '\n… ' + (model.warnings.length - 5) + ' more' : '') : '', true);
+    setLevel('vlan');
+  } catch (e) {
+    model = null;
+    $('matrix').replaceChildren();
+    $('meta').textContent = name;
+    notice(name + ': ' + e.message);
+  }
+}
+
+$('file').addEventListener('change', e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => load(rd.result, f.name);
+  rd.readAsText(f);
+  e.target.value = '';
+});
+
+// -------------------------------------------------------------- collapsing --
+
+function setLevel(level) {
+  collapsed = new Set();
+  if (model) for (const z of model.tree) {
+    if (level === 'zone') collapsed.add('z:' + z.id);
+    if (level === 'vlan') z.vlans.forEach(v => collapsed.add('v:' + v.id));
+  }
+  selected = null;
+  render();
+}
+$('lvl-zone').onclick = () => setLevel('zone');
+$('lvl-vlan').onclick = () => setLevel('vlan');
+$('lvl-all').onclick = () => setLevel('all');
+
+function toggle(key) {
+  collapsed.has(key) ? collapsed.delete(key) : collapsed.add(key);
+  selected = null;
+  render();
+}
+
+// Visible axis entries (cols) and header cells for one axis.
+function axis() {
+  const cols = [], cells = [];
+  for (const z of model.tree) {
+    const zk = 'z:' + z.id;
+    if (collapsed.has(zk)) {
+      cols.push({ leaves: FM.leavesOfZone(z), path: z.name });
+      cells.push({ level: 0, start: cols.length - 1, span: 1, depth: 3, label: z.name, key: zk, cls: 'zone', open: false });
+      continue;
+    }
+    const zStart = cols.length;
+    for (const v of z.vlans) {
+      const vk = 'v:' + v.id;
+      const vlabel = v.pseudo ? v.name : v.name + (v.vlan ? ' (' + v.vlan + ')' : '');
+      if (collapsed.has(vk)) {
+        cols.push({ leaves: v.leaves, path: z.name + ' / ' + vlabel });
+        cells.push({ level: 1, start: cols.length - 1, span: 1, depth: 2, label: vlabel, key: vk, cls: 'vlan', open: false });
+        continue;
+      }
+      const vStart = cols.length;
+      for (const l of v.leaves) {
+        cols.push({ leaves: [l], path: z.name + ' / ' + vlabel + ' / ' + l.label });
+        cells.push({ level: 2, start: cols.length - 1, span: 1, depth: 1, label: l.label, cls: 'col leaf', kind: l.kind });
+      }
+      cells.push({ level: 1, start: vStart, span: cols.length - vStart, depth: 1, label: vlabel, key: vk, cls: 'vlan', open: true });
+    }
+    cells.push({ level: 0, start: zStart, span: cols.length - zStart, depth: 1, label: z.name, key: zk, cls: 'zone', open: true });
+  }
+  return { cols, cells };
+}
+
+// ----------------------------------------------------------------- render --
+
+function cellLabel(a) {
+  if (a.state === 'allow') return 'Allow all';
+  if (a.state === 'block') return 'Block all';
+  if (a.state === 'same') return '·';
+  return a.base === 'mixed' && !a.count ? 'Mixed' : 'Policies' + (a.count ? ' · ' + a.count : '');
+}
+
+function headerTh(c, vertical) {
+  const th = el('th', { className: c.cls + (c.key ? ' toggle' : '') });
+  if (c.key) th.title = c.open ? 'Collapse' : 'Expand';
+  th.append((c.key ? (c.open ? '▾ ' : '▸ ') : '') + c.label);
+  if (vertical) { th.rowSpan = c.span; th.colSpan = c.depth; } else { th.colSpan = c.span; th.rowSpan = c.depth; }
+  if (c.key) th.onclick = () => toggle(c.key);
+  return th;
+}
+
+function render() {
+  const t = $('matrix');
+  t.replaceChildren();
+  if (!model) return;
+  const ax = axis();
+  const thead = el('thead');
+  for (let r = 0; r < 3; r++) {
+    const tr = el('tr');
+    if (r === 0) {
+      const corner = el('th', { colSpan: 3, rowSpan: 3 }, 'Source ↓ / Destination →');
+      corner.style.position = 'sticky'; corner.style.left = '0'; corner.style.zIndex = '3';
+      tr.append(corner);
+    }
+    ax.cells.filter(c => c.level === r).sort((a, b) => a.start - b.start).forEach(c => tr.append(headerTh(c, false)));
+    thead.append(tr);
+  }
+  const tbody = el('tbody');
+  ax.cols.forEach((row, ri) => {
+    const tr = el('tr');
+    ax.cells.filter(c => c.start === ri).sort((a, b) => a.level - b.level).forEach(c => {
+      // each row-header cell starts at its own row index; render with spans transposed
+      const th = headerTh(c, true);
+      tr.append(th);
+    });
+    ax.cols.forEach((col, ci) => {
+      const a = FM.aggregate(model, row.leaves, col.leaves);
+      const td = el('td', { className: 'cell ' + a.state + (a.state === 'policies' ? ' b-' + a.base : '') }, cellLabel(a));
+      td.title = row.path + '  →  ' + col.path + '\n' + cellLabel(a);
+      if (a.state !== 'same') td.onclick = () => select(row, col, td, a);
+      if (selected && selected.r === ri && selected.c === ci) td.classList.add('sel');
+      td.dataset.r = ri; td.dataset.c = ci;
+      tr.append(td);
+    });
+    tbody.append(tr);
+  });
+  t.append(thead, tbody);
+  // Keep the column headers stuck below one another while scrolling.
+  const rows = thead.rows;
+  let top = 0;
+  for (const r of rows) { for (const c of r.cells) c.style.top = top + 'px'; top += r.offsetHeight || 24; }
+}
+
+function select(row, col, td, a) {
+  document.querySelectorAll('td.sel').forEach(x => x.classList.remove('sel'));
+  td.classList.add('sel');
+  selected = { r: +td.dataset.r, c: +td.dataset.c };
+  showDetail(row, col, a);
+}
+
+function portsText(s) { return s.port_matching_type === 'SPECIFIC' || s.port ? (s.port || '') : ''; }
+function targetText(s) {
+  const bits = [s.matching_target];
+  if (s.matching_target === 'CLIENT') bits.push((s.client_macs || []).length + ' MAC(s)');
+  if (s.matching_target === 'NETWORK') bits.push((s.network_ids || []).map(id => (model.netById.get(id) || {}).name || id).join(', '));
+  if (s.matching_target === 'IP') bits.push((s.ips || []).join(', '));
+  if (s.matching_target === 'WEB') bits.push((s.web_domains || []).join(', '));
+  if (s.match_opposite_networks || s.match_opposite_ips || s.match_opposite_clients) bits.push('(all except)');
+  const p = portsText(s);
+  if (p) bits.push('ports ' + p);
+  return bits.join(' ');
+}
+
+function ruleRow(p, role, pairs) {
+  const tr = el('tr');
+  const act = el('span', { className: 'pill ' + (p.action === 'ALLOW' ? 'allow' : 'block') }, p.action);
+  tr.append(el('td', {}, String(p.index)), el('td', {}, p.name + (p.predefined ? ' (predefined)' : '')),
+    el('td', {}, act), el('td', {}, p.protocol), el('td', {}, targetText(p.source)), el('td', {}, targetText(p.destination)),
+    el('td', { className: role === 'redundant' ? 'dim' : '' }, role + (pairs ? ' · ' + pairs + ' pair(s)' : '')));
+  return tr;
+}
+
+function showDetail(row, col, a) {
+  const d = $('detail');
+  d.replaceChildren(el('h2', {}, row.path + '  →  ' + col.path), el('div', {}, 'Result: ' + cellLabel(a) +
+    (a.state === 'policies' ? (a.base === 'mixed' ? ' (defaults differ between devices)' : ' (default ' + a.base + ')') : '')));
+  const roleOf = (e, p) => (e.applied.find(x => x.p === p) || {}).role;
+  const single = a.cells.length === 1;
+  const byRule = new Map();
+  for (const c of a.cells) for (const x of c.e.applied) {
+    const k = x.p._id + '|' + x.p.index;
+    const cur = byRule.get(k) || { p: x.p, pairs: 0, role: x.role };
+    cur.pairs++;
+    byRule.set(k, cur);
+  }
+  const rules = [...byRule.values()].sort((x, y) => x.p.index - y.p.index);
+  const tbl = el('table');
+  tbl.append(el('thead', {}, el('tr', {}, ...['Index', 'Policy', 'Action', 'Protocol', 'Source', 'Destination', single ? 'Role' : 'Applies to'].map(h => el('th', {}, h)))));
+  const tb = el('tbody');
+  for (const r of rules) tb.append(ruleRow(r.p, single ? r.role : r.role === 'terminal' ? 'decides' : 'applies', single ? 0 : r.pairs + ' of ' + a.cells.length));
+  tbl.append(tb);
+  d.append(tbl);
+  if (a.cells.some(c => c.e.assumed)) d.append(el('p', { className: 'dim' }, 'Some pairs have no catch-all rule in the export; Allow is assumed there.'));
+  d.append(el('p', { className: 'dim' }, 'Narrow rules with the same action as the catch-all are listed as redundant. Schedules and IPv6 are not evaluated.'));
+}
+
+autoLoad();
+</script>
+</body>
+</html>

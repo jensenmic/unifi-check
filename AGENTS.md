@@ -1,4 +1,4 @@
-<!-- Verified 2026-12-23 against 7b7fd1d. -->
+<!-- Verified 2026-12-23 against 3142494. -->
 
 # unifi
 
@@ -13,10 +13,15 @@ Read-only UniFi OS config exporter for security audits. Single script, `unifi_au
 - Treat `unifi_audit_*.json` as sensitive network config, even redacted. Do not commit or paste it elsewhere; `.gitignore` excludes it.
 - Add no third-party dependencies; the script must run with bare `python3`.
 
+## Where things are
+
+- Viewing an export: `serve_matrix.py` (stdlib server, 127.0.0.1 only) serves `firewall_matrix.html` and `matrix.js`, which hold all matrix logic. They only read exports; the read-only and no-dependency rules above apply to them too.
+
 ## Running and verifying
 
+- Tests: `node --test test_matrix.js` and `python3 -m unittest test_serve_matrix`. Run the viewer with `python3 serve_matrix.py` in the folder holding the exports.
 - Run: `python3 unifi_audit_export.py --host <console-ip>`. Output defaults to `unifi_audit_<today>.json` in the cwd.
-- No tests or linter exist. Check changes with `python3 -m py_compile unifi_audit_export.py`, and run against a live console only with the user's approval.
+- No linter exists. Check exporter changes with `python3 -m py_compile unifi_audit_export.py`, and run it against a live console only with the user's approval.
 - TLS verification is off by default (consoles use self-signed certs); `--verify-tls` enables it.
 
 ## Known pitfalls
